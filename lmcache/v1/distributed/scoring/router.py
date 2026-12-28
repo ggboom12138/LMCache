@@ -148,6 +148,12 @@ class StateRouter:
         self._thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
 
+        # Probe state (updated by _run_probes, read by _publish_metrics)
+        self._probe_results: list[Optional[dict[str, Optional[float]]]] = [
+            None
+        ] * len(paths)
+        self._probe_times: list[Optional[float]] = [None] * len(paths)
+
         # Start the :9091 metrics server (idempotent, failure-tolerant)
         metrics.start_metrics_server()
 
@@ -294,11 +300,29 @@ class StateRouter:
                 self.refresh_from(raw_by_path)
             except Exception:
                 logger.exception("state_aware: collection cycle failed")
-                for i in range(len(self._paths)):
-                    metrics.ssd_probe_failed_total.labels(
-                        path=self._paths[i], device=self._devices[i]
-                    ).inc()
+            self._run_probes()
             self._stop_event.wait(self._score_interval)
+
+    def _run_probes(self) -> None:
+        """Run the active bandwidth probe on every disk.
+
+        A probe failure increments the ``probe_failed_total`` counter
+        for that disk and leaves the previous probe results (and the
+        age timestamp) in place, so a single failed probe does not
+        erase the last known performance.
+        """
+        for i, collector in enumerate(self._collectors):
+            try:
+                result = collector.probe_perf()
+                self._probe_results[i] = result
+                self._probe_times[i] = time.monotonic()
+            except Exception:
+                logger.exception(
+                    "state_aware: probe failed for %s", self._paths[i]
+                )
+                metrics.ssd_probe_failed_total.labels(
+                    path=self._paths[i], device=self._devices[i]
+                ).inc()
 
     # -----------------------------------------------------------------
     # Metrics publishing
@@ -370,19 +394,44 @@ class StateRouter:
                 util_raw * 100.0 if util_raw is not None else -1.0
             )
 
-            # -- probe gauges (sysfs-derived; -1 = not available) --
-            for raw_key, gauge in (
-                ("w_bw_mbs", metrics.ssd_probe_w_bw_mbps),
-                ("r_bw_mbs", metrics.ssd_probe_r_bw_mbps),
-                ("w_iops", metrics.ssd_probe_w_iops),
-                ("r_iops", metrics.ssd_probe_r_iops),
-                ("w_lat_ms", metrics.ssd_probe_w_lat_ms),
-                ("r_lat_ms", metrics.ssd_probe_r_lat_ms),
-            ):
-                gauge.labels(**labels).set(
-                    raw.get(raw_key) if raw.get(raw_key) is not None else -1.0
+            # -- probe gauges (from probe_perf(), not sysfs; -1 = never probed) --
+            probe = self._probe_results[i]
+            if probe is not None:
+                metrics.ssd_probe_w_bw_mbps.labels(**labels).set(
+                    probe.get("w_bw_mbps") or -1.0
                 )
-            metrics.ssd_probe_age_seconds.labels(**labels).set(0.0)
+                metrics.ssd_probe_r_bw_mbps.labels(**labels).set(
+                    probe.get("r_bw_mbps") or -1.0
+                )
+                metrics.ssd_probe_w_iops.labels(**labels).set(
+                    probe.get("w_iops") or -1.0
+                )
+                metrics.ssd_probe_r_iops.labels(**labels).set(
+                    probe.get("r_iops") or -1.0
+                )
+                metrics.ssd_probe_w_lat_ms.labels(**labels).set(
+                    probe.get("w_lat_ms") or -1.0
+                )
+                metrics.ssd_probe_r_lat_ms.labels(**labels).set(
+                    probe.get("r_lat_ms") or -1.0
+                )
+                probe_time = self._probe_times[i]
+                metrics.ssd_probe_age_seconds.labels(**labels).set(
+                    time.monotonic() - probe_time
+                    if probe_time is not None
+                    else -1.0
+                )
+            else:
+                for gauge in (
+                    metrics.ssd_probe_w_bw_mbps,
+                    metrics.ssd_probe_r_bw_mbps,
+                    metrics.ssd_probe_w_iops,
+                    metrics.ssd_probe_r_iops,
+                    metrics.ssd_probe_w_lat_ms,
+                    metrics.ssd_probe_r_lat_ms,
+                    metrics.ssd_probe_age_seconds,
+                ):
+                    gauge.labels(**labels).set(-1.0)
 
             # -- capacity gauges --
             metrics.ssd_allocated_gb.labels(**labels).set(

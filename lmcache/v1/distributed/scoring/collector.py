@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Mapping, Optional
 import json
 import os
+import random as _probe_random
 import subprocess
 import time
 
@@ -31,6 +32,18 @@ _SMARTCTL = "smartctl"
 
 #: Timeout for a single smartctl invocation in seconds.
 _SMART_TIMEOUT_S = 5.0
+
+#: Probe file name (hidden, deleted after each probe).
+_PROBE_FILE = ".lmcache_probe"
+
+#: Sequential probe size in bytes (256 MB).
+_PROBE_SEQ_BYTES = 256 * 1024 * 1024
+
+#: Random I/O block size in bytes (4 KB).
+_PROBE_BLOCK = 4096
+
+#: Number of random I/O operations per probe.
+_PROBE_RANDOM_OPS = 1000
 
 
 class MetricCollector:
@@ -80,6 +93,80 @@ class MetricCollector:
             **temps,
             **io,
         }
+
+    # -----------------------------------------------------------------
+    # Active performance probe
+    # -----------------------------------------------------------------
+
+    def probe_perf(self) -> dict[str, Optional[float]]:
+        """Run an active bandwidth probe on this disk.
+
+        Writes and reads a 256 MB test file sequentially (bandwidth),
+        then does 1000 random 4 KB writes and reads (IOPS, latency).
+        The test file is deleted after the probe.
+
+        Returns:
+            A dict with ``w_bw_mbps``, ``r_bw_mbps``, ``w_iops``,
+            ``r_iops``, ``w_lat_ms``, ``r_lat_ms``.
+
+        Raises:
+            OSError: When the probe file cannot be written or read.
+        """
+        test_path = self._mount / _PROBE_FILE
+        result: dict[str, Optional[float]] = {}
+        try:
+            # --- sequential write ---
+            buffer = b"\x00" * _PROBE_SEQ_BYTES
+            start = time.perf_counter()
+            with open(test_path, "wb") as f:
+                f.write(buffer)
+            elapsed = time.perf_counter() - start
+            result["w_bw_mbps"] = _PROBE_SEQ_BYTES / (1024 * 1024) / elapsed
+            result["w_lat_ms"] = elapsed * 1000.0
+
+            # --- sequential read ---
+            start = time.perf_counter()
+            with open(test_path, "rb") as f:
+                _ = f.read()
+            elapsed = time.perf_counter() - start
+            result["r_bw_mbps"] = _PROBE_SEQ_BYTES / (1024 * 1024) / elapsed
+            result["r_lat_ms"] = elapsed * 1000.0
+
+            # --- random write (4K) ---
+            block = b"\x00" * _PROBE_BLOCK
+            fd = os.open(test_path, os.O_WRONLY)
+            try:
+                start = time.perf_counter()
+                for _ in range(_PROBE_RANDOM_OPS):
+                    offset = _probe_random.randrange(
+                        0, _PROBE_SEQ_BYTES - _PROBE_BLOCK
+                    )
+                    os.pwrite(fd, block, offset)
+                elapsed = time.perf_counter() - start
+            finally:
+                os.close(fd)
+            result["w_iops"] = _PROBE_RANDOM_OPS / elapsed
+
+            # --- random read (4K) ---
+            fd = os.open(test_path, os.O_RDONLY)
+            try:
+                start = time.perf_counter()
+                for _ in range(_PROBE_RANDOM_OPS):
+                    offset = _probe_random.randrange(
+                        0, _PROBE_SEQ_BYTES - _PROBE_BLOCK
+                    )
+                    os.pread(fd, _PROBE_BLOCK, offset)
+                elapsed = time.perf_counter() - start
+            finally:
+                os.close(fd)
+            result["r_iops"] = _PROBE_RANDOM_OPS / elapsed
+
+            return result
+        finally:
+            try:
+                test_path.unlink()
+            except OSError:
+                pass
 
     # -----------------------------------------------------------------
     # SMART data

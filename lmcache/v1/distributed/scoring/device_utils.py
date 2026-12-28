@@ -14,12 +14,18 @@ from typing import Optional
 import os
 
 _SYS_BLOCK = Path("/sys/block")
+_SYS_DEV_BLOCK = Path("/sys/dev/block")
 _SYS_CLASS_THERMAL = Path("/sys/class/thermal")
 _SYS_CLASS_HWMON = Path("/sys/class/hwmon")
 
 
 def find_block_device(mount_path: str) -> Optional[str]:
     """Return the block device name serving a mount point.
+
+    Resolves the mount's ``st_dev`` through the
+    ``/sys/dev/block/<major>:<minor>`` symlink, which points directly
+    at the device or partition's sysfs directory — so partitions
+    (e.g. ``nvme1n1p3``) resolve to their parent disk correctly.
 
     Args:
         mount_path: A filesystem mount point.
@@ -29,7 +35,7 @@ def find_block_device(mount_path: str) -> Optional[str]:
         ``None`` when it cannot be determined (non-Linux, or a virtual
         filesystem with no backing device).
     """
-    if not hasattr(os, "major") or not _SYS_BLOCK.is_dir():
+    if not hasattr(os, "major") or not _SYS_DEV_BLOCK.is_dir():
         return None
     try:
         st = os.stat(mount_path)
@@ -37,24 +43,17 @@ def find_block_device(mount_path: str) -> Optional[str]:
     except (OSError, AttributeError):
         return None
 
-    if not _SYS_BLOCK.is_dir():
+    # /sys/dev/block/<major>:<minor> is a symlink to the device's
+    # sysfs directory (or the partition's); realpath resolves it
+    dev_link = _SYS_DEV_BLOCK / f"{major_num}:{minor_num}"
+    try:
+        real = os.path.realpath(str(dev_link))
+        name = os.path.basename(real)
+        if not name:
+            return None
+        return _resolve_partition(name)
+    except (OSError, ValueError):
         return None
-
-    for dev_dir in _SYS_BLOCK.iterdir():
-        if not dev_dir.is_dir():
-            continue
-        try:
-            dev = dev_dir / "dev"
-            content = dev.read_text().strip()
-            parts = content.split(":")
-            if len(parts) == 2:
-                if int(parts[0]) == major_num and int(parts[1]) == minor_num:
-                    # Resolve a partition to its parent disk
-                    name = dev_dir.name
-                    return _resolve_partition(name)
-        except (OSError, ValueError):
-            continue
-    return None
 
 
 def _resolve_partition(name: str) -> str:

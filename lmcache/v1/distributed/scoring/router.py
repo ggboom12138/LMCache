@@ -63,6 +63,12 @@ BETA_DEFAULT = 2.0
 #: maximum weight, so a weak disk is never fully starved.
 WEIGHT_FLOOR_RATIO = 0.03
 
+#: Unknown disks (coverage < MIN_COVERAGE) get this trickle weight:
+#: unknown means we cannot see the disk, not that it is broken.
+#: A trickle keeps it receiving enough writes to eventually collect
+#: enough data to become known.
+STATE_MIN_WEIGHT = 0.05
+
 #: A disk at or above this temperature is gated (never selected).
 TEMP_REJECT_C = 75.0
 
@@ -155,9 +161,10 @@ class StateRouter:
 
         total = sum(weights)
         if total <= 0:
-            raise RuntimeError(
-                "state_aware: no eligible disk (all gated or unknown)"
-            )
+            # All disks gated (temperature >= 75C): fall back to random
+            # rather than crash; the sensor readings might be wrong, and
+            # writing to a hot disk is better than failing the adapter.
+            return rng.randrange(len(self._paths))
 
         point = rng.random() * total
         cumulative = 0.0
@@ -324,9 +331,7 @@ class StateRouter:
         """Compute selection weights (must hold ``self._lock``)."""
         raw_weights = []
         for i in range(len(self._paths)):
-            if self._coverages[i] < MIN_COVERAGE:
-                raw_weights.append(0.0)
-                continue
+            # Temperature gate: a known-hot disk gets zero
             if (
                 self._enable_temp
                 and self._disk_temps[i] is not None
@@ -334,6 +339,13 @@ class StateRouter:
             ):
                 raw_weights.append(0.0)
                 continue
+            # Unknown disk: cannot see it, not broken — trickle
+            # weight so it keeps receiving enough writes to become
+            # known
+            if self._coverages[i] < MIN_COVERAGE:
+                raw_weights.append(STATE_MIN_WEIGHT)
+                continue
+            # Known disk: score-based weight
             score = self._scores[i]
             if score <= 0:
                 raw_weights.append(0.0)

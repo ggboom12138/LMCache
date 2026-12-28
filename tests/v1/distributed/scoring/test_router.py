@@ -82,11 +82,12 @@ class TestWeights:
         w = router.weights()
         assert w[0] > 0.0
 
-    def test_unknown_coverage_is_not_selectable(self) -> None:
+    def test_unknown_coverage_gets_trickle_weight(self) -> None:
         router = _two_disk_router(beta=2.0)
         _inject(router, [(0, 10000, 0.4, None), (1, 5000, 1.0, None)])
         w = router.weights()
-        assert w[0] == 0.0
+        # unknown means we cannot see it, not that it is broken
+        assert w[0] == pytest.approx(0.05)
 
     def test_coverage_at_min_boundary_is_selectable(self) -> None:
         router = _two_disk_router(beta=2.0)
@@ -118,16 +119,18 @@ class TestConstruction:
 
 
 class TestPicking:
-    def test_all_disks_gated_raises(self) -> None:
+    def test_all_gated_falls_back_to_random(self) -> None:
         router = _two_disk_router(beta=2.0)
         _inject(router, [(0, 10000, 1.0, 80.0), (1, 8000, 1.0, 76.0)])
-        with pytest.raises(RuntimeError, match="eligible"):
-            router.pick(random.Random(0), 2, None)
+        # better to write to a hot disk than to crash the adapter
+        idx = router.pick(random.Random(0), 2, None)
+        assert idx in (0, 1)
 
-    def test_no_scores_yet_raises(self) -> None:
+    def test_no_scores_yet_picks_with_trickle_weight(self) -> None:
         router = _two_disk_router(beta=2.0)
-        with pytest.raises(RuntimeError, match="eligible"):
-            router.pick(random.Random(0), 2, None)
+        # all disks unknown (coverage 0.0) -> trickle weight -> pick works
+        idx = router.pick(random.Random(0), 2, None)
+        assert idx in (0, 1)
 
     def test_pick_returns_a_valid_disk_index(self) -> None:
         router = _two_disk_router(beta=2.0)
@@ -188,10 +191,11 @@ class TestRefreshFromRaw:
         router.refresh_from({_key(0): raw, _key(1): raw})
         assert all(cov >= scorer_cov for cov, scorer_cov in zip(router.coverages(), [0.6, 0.6]))
 
-    def test_empty_raw_makes_disk_unknown(self) -> None:
+    def test_empty_raw_makes_disks_unknown_with_trickle(self) -> None:
         router = _two_disk_router(beta=2.0)
         router.refresh_from({_key(0): {}, _key(1): {}})
-        assert router.weights() == [0.0, 0.0]
+        # unknown disks still get trickle weight, so all > 0
+        assert all(w == pytest.approx(0.05) for w in router.weights())
 
     def test_enable_temp_false_drops_temp_metrics_and_gate(self) -> None:
         router = StateRouter(

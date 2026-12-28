@@ -49,6 +49,10 @@ from lmcache.v1.distributed.key_codec import (
     encode_fs_filename,
     try_decode_fs_filename,
 )
+from lmcache.v1.distributed.scoring.router import (
+    StateAwareConfig,
+    StateRouter,
+)
 from lmcache.v1.distributed.l2_adapters.base import (
     L2AdapterInterface,
     L2TaskId,
@@ -84,9 +88,12 @@ def _pick_uniform_random(
 
 #: Selection algorithms: name -> picker.  A picker draws the target disk
 #: for one new key; it runs on the store submitter thread with the
-#: adapter's rng.
+#: adapter's rng.  ``state_aware`` is listed for validation but wired
+#: through ``StateRouter`` in ``__init__`` (it needs the mount paths
+#: and the state configuration block).
 _SELECTION_ALGOS: dict[str, Callable[[random.Random, int, ObjectKey], int]] = {
     "uniform_random": _pick_uniform_random,
+    "state_aware": None,  # type: ignore[assignment]  # wired in __init__
 }
 
 
@@ -116,6 +123,7 @@ class FSMultiL2AdapterConfig(L2AdapterConfigBase):
         per_disk_capacity_gb: float = 0.0,
         selection_algo: str = "uniform_random",
         random_seed: int | None = None,
+        state: StateAwareConfig | None = None,
     ):
         """Build the config; see the class docstring for each field.
 
@@ -124,10 +132,12 @@ class FSMultiL2AdapterConfig(L2AdapterConfigBase):
             per_disk_capacity_gb: Per-disk byte limit (GiB).
             selection_algo: Placement algorithm name.
             random_seed: Seed for the placement rng, or ``None``.
+            state: State-aware selection tunables, or ``None``.
 
         Raises:
             ValueError: If ``selection_algo`` names no registered
-                algorithm.
+                algorithm, or ``state_aware`` is given with fewer
+                than 2 paths.
         """
         self.paths = paths
         self.per_disk_capacity_gb = per_disk_capacity_gb
@@ -138,6 +148,12 @@ class FSMultiL2AdapterConfig(L2AdapterConfigBase):
             )
         self.selection_algo = selection_algo
         self.random_seed = random_seed
+        if selection_algo == "state_aware" and len(paths) < 2:
+            raise ValueError(
+                "state_aware selection requires at least 2 paths, "
+                f"got {len(paths)}"
+            )
+        self.state = state
 
     @classmethod
     def from_dict(cls, d: dict) -> "FSMultiL2AdapterConfig":
@@ -193,11 +209,52 @@ class FSMultiL2AdapterConfig(L2AdapterConfigBase):
                 "supported deployment."
             )
 
+        state: StateAwareConfig | None = None
+        selection_algo = d.get("selection_algo", "uniform_random")
+        raw_state = d.get("state")
+        if raw_state is not None and selection_algo != "state_aware":
+            logger.info(
+                "fs_multi: ignoring 'state' block because selection_algo "
+                "is %r, not 'state_aware'",
+                selection_algo,
+            )
+        elif selection_algo == "state_aware":
+            if raw_state is None:
+                state = StateAwareConfig()
+            elif not isinstance(raw_state, dict):
+                raise ValueError("state must be a JSON object when given")
+            else:
+                interval = raw_state.get("score_interval", 300.0)
+                if (
+                    isinstance(interval, bool)
+                    or not isinstance(interval, (int, float))
+                    or interval <= 0
+                ):
+                    raise ValueError(
+                        "state.score_interval must be a positive number"
+                    )
+                enable_temp = raw_state.get("enable_temp", True)
+                if not isinstance(enable_temp, bool):
+                    raise ValueError("state.enable_temp must be a boolean")
+                beta = raw_state.get("beta", 2.0)
+                if (
+                    isinstance(beta, bool)
+                    or not isinstance(beta, (int, float))
+                    or beta <= 0
+                ):
+                    raise ValueError("state.beta must be a positive number")
+                state = StateAwareConfig(
+                    score_interval=float(interval),
+                    enable_temp=enable_temp,
+                    beta=float(beta),
+                )
+
         return cls(
             paths=paths,
             per_disk_capacity_gb=float(raw_cap),
-            selection_algo=d.get("selection_algo", "uniform_random"),
+            selection_algo=selection_algo,
             random_seed=raw_seed,
+            state=state,
         )
 
     @classmethod
@@ -211,9 +268,17 @@ class FSMultiL2AdapterConfig(L2AdapterConfigBase):
             "disk evicts its LRU-oldest entries once it is exceeded "
             "(default 0 disables eviction)\n"
             "- selection_algo (str): placement algorithm for new keys "
-            '(default "uniform_random")\n'
+            '(default "uniform_random"; "state_aware" requires at least '
+            "2 paths)\n"
             "- random_seed (int): seed the placement rng for reproducible "
             "key -> disk assignment (optional, default null)\n"
+            "- state (object, state_aware only): tunables for the "
+            "state_aware algorithm — score_interval (float, seconds "
+            "between collection cycles, default 300), enable_temp "
+            "(bool, collect temperatures and gate at 75C, default "
+            "true), beta (float, weight power; 2.0 gives ~10x "
+            "preference for 9600 vs 3000, default 2.0). Ignored with "
+            "any algorithm other than state_aware.\n"
             "\n"
             "Rejected keys:\n"
             "- eviction: each disk already runs its own per-disk LRU, so a "
@@ -273,14 +338,28 @@ class FSMultiL2Adapter(L2AdapterInterface):
         self._per_disk_capacity_bytes = per_disk_bytes
         self._persist_enabled = config.persist_config.persist_enabled
         self._selection_algo = config.selection_algo
-        try:
-            self._selector = _SELECTION_ALGOS[config.selection_algo]
-        except KeyError:
-            known = ", ".join(sorted(_SELECTION_ALGOS))
-            raise ValueError(
-                f"unknown selection_algo {config.selection_algo!r}; known: {known}"
-            ) from None
         self._rng = random.Random(config.random_seed)
+        self._router: StateRouter | None = None
+
+        if config.selection_algo == "state_aware":
+            state_cfg = config.state or StateAwareConfig()
+            self._router = StateRouter(
+                paths=config.paths,
+                collector=None,
+                score_interval=state_cfg.score_interval,
+                enable_temp=state_cfg.enable_temp,
+                beta=state_cfg.beta,
+            )
+            self._selector = self._router.pick
+        else:
+            try:
+                self._selector = _SELECTION_ALGOS[config.selection_algo]
+            except (KeyError, TypeError):
+                known = ", ".join(sorted(_SELECTION_ALGOS))
+                raise ValueError(
+                    f"unknown selection_algo {config.selection_algo!r}; "
+                    f"known: {known}"
+                ) from None
 
         self._key_disk: dict[ObjectKey, int] = {}
         self._disk_lru: list[OrderedDict[ObjectKey, tuple[int, bool]]] = [
@@ -538,6 +617,8 @@ class FSMultiL2Adapter(L2AdapterInterface):
         self._store_efd.close()
         self._lookup_efd.close()
         self._load_efd.close()
+        if self._router is not None:
+            self._router.close()
         logger.info("FSMultiL2Adapter closed")
 
     # ------------------------------------------------------------------

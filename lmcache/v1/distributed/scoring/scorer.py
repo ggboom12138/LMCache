@@ -98,7 +98,7 @@ def aggregate(
         weight_sum += weight
     if weight_sum == 0.0:
         return 0, 0.0
-    score = round(SCORE_SCALE * weighted_sum / weight_sum)
+    score = int(SCORE_SCALE * weighted_sum / weight_sum)
     return score, weight_sum
 
 

@@ -17,7 +17,6 @@ from pathlib import Path
 from typing import Mapping, Optional
 import json
 import os
-import re
 import subprocess
 import time
 
@@ -87,7 +86,7 @@ class MetricCollector:
     # -----------------------------------------------------------------
 
     def _read_smart(self) -> dict[str, Optional[float]]:
-        """Read wear and spare from smartctl JSON output."""
+        """Read wear, spare and temperature from smartctl JSON output."""
         device = device_utils.find_block_device(str(self._mount))
         if device is None:
             return {}
@@ -98,8 +97,9 @@ class MetricCollector:
                 text=True,
                 timeout=_SMART_TIMEOUT_S,
             )
-            if result.returncode != 0:
-                return {}
+            # smartctl uses a bitmask exit code; bit 2 (value 4) means
+            # "some warning" but the JSON payload is still valid.  Only
+            # a JSON parse failure means we truly have no data.
             data = json.loads(result.stdout)
         except (
             FileNotFoundError,
@@ -108,13 +108,16 @@ class MetricCollector:
         ):
             return {}
 
-        wear = self._extract_nvme_wear(data) or self._extract_ata_wear(data)
-        spare = self._extract_nvme_spare(data) or self._extract_ata_spare(data)
         out: dict[str, Optional[float]] = {}
+        wear = self._extract_nvme_wear(data)
+        spare = self._extract_nvme_spare(data)
+        temp = self._extract_nvme_temp(data)
         if wear is not None:
             out["wear_pct"] = wear
         if spare is not None:
             out["spare_pct"] = spare
+        if temp is not None:
+            out["nvme_temp_c"] = temp
         return out
 
     @staticmethod
@@ -122,7 +125,7 @@ class MetricCollector:
         """Extract NVMe "Percentage Used" from smartctl JSON."""
         try:
             items = data["nvme_smart_health_information_log"]
-            used = items.get("percent_used")
+            used = items.get("percentage_used")
             if used is not None:
                 return float(used)
         except (KeyError, TypeError, ValueError):
@@ -142,32 +145,21 @@ class MetricCollector:
         return None
 
     @staticmethod
-    def _extract_ata_wear(data: dict) -> Optional[float]:
-        """Extract ATA "Wear Leveling Count" from smartctl JSON."""
+    def _extract_nvme_temp(data: dict) -> Optional[float]:
+        """Extract NVMe temperature from smartctl JSON."""
         try:
-            table = data["ata_smart_attributes"]["table"]
-            for attr in table:
-                if attr.get("name") == "Wear_Leveling_Count":
-                    raw_val = attr.get("raw", {}).get("value")
-                    if raw_val is not None:
-                        return float(raw_val)
+            items = data["nvme_smart_health_information_log"]
+            temp = items.get("temperature")
+            if temp is not None:
+                return float(temp)
         except (KeyError, TypeError, ValueError):
             pass
-        return None
-
-    @staticmethod
-    def _extract_ata_spare(data: dict) -> Optional[float]:
-        """Extract ATA "Available_Reservd_Space" from smartctl JSON."""
+        # some smartctl versions expose it at the top level
         try:
-            table = data["ata_smart_attributes"]["table"]
-            for attr in table:
-                if attr.get("id") == 170 or "Reservd" in str(
-                    attr.get("name", "")
-                ):
-                    raw_val = attr.get("raw", {}).get("value")
-                    if raw_val is not None:
-                        return float(raw_val)
-        except (KeyError, TypeError, ValueError):
+            temp = data.get("temperature")
+            if temp is not None:
+                return float(temp)
+        except (TypeError, ValueError):
             pass
         return None
 
@@ -186,16 +178,13 @@ class MetricCollector:
         }
 
     @staticmethod
-    def _read_disk_temp(smart: Mapping[str, ...]) -> Optional[float]:
-        """Disk temperature from smartctl or hwmon."""
-        # NVMe
-        try:
-            data = smart.get("_nvme_temp")
-            if data is not None:
-                return data
-        except (KeyError, TypeError):
-            pass
-        # SATA via hwmon
+    def _read_disk_temp(smart: Mapping[str, Optional[float]]) -> Optional[float]:
+        """Disk temperature from smartctl NVMe data, or hwmon as fallback."""
+        # NVMe temperature extracted by _read_smart
+        nvme_temp = smart.get("nvme_temp_c")
+        if nvme_temp is not None:
+            return nvme_temp
+        # hwmon fallback (SATA drives with hwmon sensors)
         return device_utils.find_disk_temp()
 
     def _read_chassis_temp(self) -> Optional[float]:
@@ -288,7 +277,9 @@ class MetricCollector:
             total = vfs.f_blocks * vfs.f_frsize
             if total <= 0:
                 return None
-            free = vfs.f_bfree * vfs.f_frsize
-            return 1.0 - free / total
+            # f_bavail: blocks available to unprivileged users (excludes
+            # reserved blocks, matching what df reports)
+            available = vfs.f_bavail * vfs.f_frsize
+            return 1.0 - available / total
         except OSError:
             return None

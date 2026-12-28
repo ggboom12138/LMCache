@@ -29,10 +29,12 @@ def find_block_device(mount_path: str) -> Optional[str]:
         ``None`` when it cannot be determined (non-Linux, or a virtual
         filesystem with no backing device).
     """
+    if not hasattr(os, "major") or not _SYS_BLOCK.is_dir():
+        return None
     try:
         st = os.stat(mount_path)
         major_num, minor_num = os.major(st.st_dev), os.minor(st.st_dev)
-    except OSError:
+    except (OSError, AttributeError):
         return None
 
     if not _SYS_BLOCK.is_dir():

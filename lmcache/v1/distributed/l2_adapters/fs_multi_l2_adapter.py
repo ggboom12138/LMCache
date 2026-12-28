@@ -349,6 +349,7 @@ class FSMultiL2Adapter(L2AdapterInterface):
                 score_interval=state_cfg.score_interval,
                 enable_temp=state_cfg.enable_temp,
                 beta=state_cfg.beta,
+                per_disk_capacity_gb=config.per_disk_capacity_gb,
             )
             self._selector = self._router.pick
         else:

@@ -278,8 +278,9 @@ class MetricCollector:
             if total <= 0:
                 return None
             # f_bavail: blocks available to unprivileged users (excludes
-            # reserved blocks, matching what df reports)
+            # reserved blocks, matching df reports)
             available = vfs.f_bavail * vfs.f_frsize
             return 1.0 - available / total
-        except OSError:
+        except (OSError, AttributeError):
+            # AttributeError: os.statvfs does not exist on non-POSIX
             return None

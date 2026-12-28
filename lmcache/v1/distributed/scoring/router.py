@@ -13,6 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping, Optional
+import os
 import random
 import threading
 import time
@@ -20,6 +21,8 @@ import time
 # First Party
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.scoring import curves
+from lmcache.v1.distributed.scoring import device_utils
+from lmcache.v1.distributed.scoring import metrics
 from lmcache.v1.distributed.scoring.collector import MetricCollector
 from lmcache.v1.distributed.scoring.scorer import (
     MIN_COVERAGE,
@@ -95,6 +98,7 @@ class StateRouter:
         score_interval: float = 300.0,
         enable_temp: bool = True,
         beta: float = 2.0,
+        per_disk_capacity_gb: float = 0.0,
     ) -> None:
         """Build the router.
 
@@ -109,6 +113,8 @@ class StateRouter:
                 collected and the temperature gate is disabled.
             beta: The power applied to the normalized score when
                 computing selection weights.
+            per_disk_capacity_gb: The declared per-disk capacity limit,
+                for the allocated_gb / total_cache_gb metrics.
 
         Raises:
             ValueError: If fewer than 2 paths are given.
@@ -122,7 +128,13 @@ class StateRouter:
         self._score_interval = score_interval
         self._enable_temp = enable_temp
         self._beta = beta
+        self._per_disk_capacity_gb = per_disk_capacity_gb
         self._lock = threading.Lock()
+
+        self._devices = [
+            device_utils.find_block_device(p) or "unknown"
+            for p in self._paths
+        ]
 
         collector_cls = collector or MetricCollector
         self._collectors = [collector_cls(p) for p in self._paths]
@@ -135,6 +147,9 @@ class StateRouter:
 
         self._thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
+
+        # Start the :9091 metrics server (idempotent, failure-tolerant)
+        metrics.start_metrics_server()
 
     # -----------------------------------------------------------------
     # Public interface
@@ -215,14 +230,15 @@ class StateRouter:
     def refresh_from(self, raw_by_path: Mapping[str, Mapping]) -> None:
         """Run the scoring pipeline from injected raw metrics.
 
-        Applies curves -> aggregation -> smoothing -> state update
-        for each disk, in the path order given at construction.
+        Applies curves -> aggregation -> smoothing -> state update ->
+        metrics publish for each disk, in the path order given at
+        construction.
 
         Args:
             raw_by_path: A mapping from mount path to a dict of raw
                 metric values (unreadable metrics as ``None``).
         """
-        subscores_list = []
+        subscores_list: list[dict] = []
         for path in self._paths:
             raw = dict(raw_by_path.get(path, {}))
             if not self._enable_temp:
@@ -231,14 +247,21 @@ class StateRouter:
             subscores = self._apply_curves(raw)
             subscores_list.append(subscores)
 
+        raw_scores: list[int] = []
         with self._lock:
             for i, subscores in enumerate(subscores_list):
                 score, coverage = aggregate(subscores)
+                raw_scores.append(score)
                 smoothed = self._smoothers[i].push(score)
                 self._scores[i] = smoothed
                 self._coverages[i] = coverage
                 raw = raw_by_path.get(self._paths[i], {})
                 self._disk_temps[i] = raw.get("disk_temp_c")
+            weights = self._weights_unlocked()
+
+        self._publish_metrics(
+            subscores_list, raw_by_path, raw_scores, weights
+        )
 
     # -----------------------------------------------------------------
     # Background thread (used with a real collector)
@@ -271,7 +294,119 @@ class StateRouter:
                 self.refresh_from(raw_by_path)
             except Exception:
                 logger.exception("state_aware: collection cycle failed")
+                for i in range(len(self._paths)):
+                    metrics.ssd_probe_failed_total.labels(
+                        path=self._paths[i], device=self._devices[i]
+                    ).inc()
             self._stop_event.wait(self._score_interval)
+
+    # -----------------------------------------------------------------
+    # Metrics publishing
+    # -----------------------------------------------------------------
+
+    def _publish_metrics(
+        self,
+        subscores_list: list[dict],
+        raw_by_path: Mapping[str, Mapping],
+        raw_scores: list[int],
+        weights: list[float],
+    ) -> None:
+        """Write the current cycle's state into every Prometheus gauge.
+
+        Args:
+            subscores_list: Per-disk sub-metric scores from curves.
+            raw_by_path: The raw metric dict per disk.
+            raw_scores: The raw (unsmoothed) aggregate scores.
+            weights: The final selection weights after the floor.
+        """
+        for i, path in enumerate(self._paths):
+            device = self._devices[i]
+            labels = {"path": path, "device": device}
+            raw = raw_by_path.get(path, {})
+
+            # -- scoring gauges --
+            metrics.ssd_score.labels(**labels).set(self._scores[i])
+            metrics.ssd_unknown.labels(**labels).set(
+                1 if self._coverages[i] < MIN_COVERAGE else 0
+            )
+            metrics.ssd_coverage.labels(**labels).set(self._coverages[i])
+            metrics.ssd_route_weight.labels(**labels).set(raw_scores[i])
+            metrics.ssd_pick_weight.labels(**labels).set(weights[i])
+
+            # -- sub-metric scores (metric label = 15 names) --
+            for name, value in subscores_list[i].items():
+                metrics.ssd_sub_score.labels(
+                    **labels, metric=name
+                ).set(value if value is not None else -1.0)
+
+            # -- raw sensor gauges (-1 = unreadable) --
+            metrics.ssd_raw_temp_c.labels(**labels).set(
+                raw.get("disk_temp_c") if raw.get("disk_temp_c") is not None else -1.0
+            )
+            metrics.ssd_raw_available_spare_pct.labels(**labels).set(
+                raw.get("spare_pct") if raw.get("spare_pct") is not None else -1.0
+            )
+            metrics.ssd_raw_pct_used.labels(**labels).set(
+                raw.get("wear_pct") if raw.get("wear_pct") is not None else -1.0
+            )
+            metrics.ssd_sys_chassis_temp_c.labels(**labels).set(
+                raw.get("chassis_temp_c") if raw.get("chassis_temp_c") is not None else -1.0
+            )
+            metrics.ssd_sys_cpu_temp_c.labels(**labels).set(
+                raw.get("cpu_temp_c") if raw.get("cpu_temp_c") is not None else -1.0
+            )
+            metrics.ssd_raw_cap_ratio.labels(**labels).set(
+                raw.get("capacity_used_ratio") if raw.get("capacity_used_ratio") is not None else -1.0
+            )
+            metrics.ssd_raw_aqu_sz.labels(**labels).set(
+                raw.get("aqu_sz") if raw.get("aqu_sz") is not None else -1.0
+            )
+            metrics.ssd_raw_write_latency_ms.labels(**labels).set(
+                raw.get("await_ms") if raw.get("await_ms") is not None else -1.0
+            )
+
+            util_raw = raw.get("util")
+            metrics.ssd_raw_util_pct.labels(**labels).set(
+                util_raw * 100.0 if util_raw is not None else -1.0
+            )
+
+            # -- probe gauges (sysfs-derived; -1 = not available) --
+            for raw_key, gauge in (
+                ("w_bw_mbs", metrics.ssd_probe_w_bw_mbps),
+                ("r_bw_mbs", metrics.ssd_probe_r_bw_mbps),
+                ("w_iops", metrics.ssd_probe_w_iops),
+                ("r_iops", metrics.ssd_probe_r_iops),
+                ("w_lat_ms", metrics.ssd_probe_w_lat_ms),
+                ("r_lat_ms", metrics.ssd_probe_r_lat_ms),
+            ):
+                gauge.labels(**labels).set(
+                    raw.get(raw_key) if raw.get(raw_key) is not None else -1.0
+                )
+            metrics.ssd_probe_age_seconds.labels(**labels).set(0.0)
+
+            # -- capacity gauges --
+            metrics.ssd_allocated_gb.labels(**labels).set(
+                self._per_disk_capacity_gb
+            )
+            metrics.ssd_total_cache_gb.labels(**labels).set(
+                self._per_disk_capacity_gb * len(self._paths)
+            )
+            used_gb = self._disk_used_gb(path)
+            metrics.ssd_used_gb.labels(**labels).set(
+                used_gb if used_gb is not None else -1.0
+            )
+
+    @staticmethod
+    def _disk_used_gb(path: str) -> Optional[float]:
+        """Compute the used capacity of a mount point in GiB."""
+        try:
+            vfs = os.statvfs(path)
+            total = vfs.f_blocks * vfs.f_frsize
+            available = vfs.f_bavail * vfs.f_frsize
+            return (total - available) / (1024.0 ** 3)
+        except (OSError, AttributeError):
+            # AttributeError: os.statvfs does not exist on non-POSIX
+            return None
 
     # -----------------------------------------------------------------
     # Internals

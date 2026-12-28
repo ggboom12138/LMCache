@@ -352,6 +352,10 @@ class FSMultiL2Adapter(L2AdapterInterface):
                 per_disk_capacity_gb=config.per_disk_capacity_gb,
             )
             self._selector = self._router.pick
+            # Start the background collection/probe thread; without
+            # this, the router never collects metrics and every disk
+            # stays at coverage 0 (trickle weight).
+            self._router.start()
         else:
             try:
                 self._selector = _SELECTION_ALGOS[config.selection_algo]

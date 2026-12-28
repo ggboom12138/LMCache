@@ -11,6 +11,7 @@ from __future__ import annotations
 
 # Standard
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Mapping, Optional
 import os
@@ -74,6 +75,22 @@ STATE_MIN_WEIGHT = 0.05
 
 #: A disk at or above this temperature is gated (never selected).
 TEMP_REJECT_C = 75.0
+
+
+def _next_probe_time() -> float:
+    """Return the epoch timestamp of the next 02:00 local time.
+
+    Probes run at startup and then daily at 02:00, avoiding
+    competition with business I/O during peak hours.
+
+    Returns:
+        The Unix timestamp of the next 02:00 local time.
+    """
+    now = datetime.now()
+    next_time = now.replace(hour=2, minute=0, second=0, microsecond=0)
+    if next_time <= now:
+        next_time += timedelta(days=1)
+    return next_time.timestamp()
 
 
 # -----------------------------------------------------------------
@@ -290,7 +307,15 @@ class StateRouter:
             self._thread = None
 
     def _run(self) -> None:
-        """The background collection loop."""
+        """The background collection loop.
+
+        Collection runs every ``score_interval``. Probes run once at
+        startup and then daily at 02:00 local time (not on every
+        cycle, to avoid competing with business I/O).
+        """
+        # Startup probe
+        self._run_probes()
+        next_probe = _next_probe_time()
         while not self._stop_event.is_set():
             try:
                 raw_by_path = {}
@@ -300,7 +325,9 @@ class StateRouter:
                 self.refresh_from(raw_by_path)
             except Exception:
                 logger.exception("state_aware: collection cycle failed")
-            self._run_probes()
+            if time.time() >= next_probe:
+                self._run_probes()
+                next_probe = _next_probe_time()
             self._stop_event.wait(self._score_interval)
 
     def _run_probes(self) -> None:
@@ -397,24 +424,18 @@ class StateRouter:
             # -- probe gauges (from probe_perf(), not sysfs; -1 = never probed) --
             probe = self._probe_results[i]
             if probe is not None:
-                metrics.ssd_probe_w_bw_mbps.labels(**labels).set(
-                    probe.get("w_bw_mbps") or -1.0
-                )
-                metrics.ssd_probe_r_bw_mbps.labels(**labels).set(
-                    probe.get("r_bw_mbps") or -1.0
-                )
-                metrics.ssd_probe_w_iops.labels(**labels).set(
-                    probe.get("w_iops") or -1.0
-                )
-                metrics.ssd_probe_r_iops.labels(**labels).set(
-                    probe.get("r_iops") or -1.0
-                )
-                metrics.ssd_probe_w_lat_ms.labels(**labels).set(
-                    probe.get("w_lat_ms") or -1.0
-                )
-                metrics.ssd_probe_r_lat_ms.labels(**labels).set(
-                    probe.get("r_lat_ms") or -1.0
-                )
+                for raw_key, gauge in (
+                    ("w_bw_mbps", metrics.ssd_probe_w_bw_mbps),
+                    ("r_bw_mbps", metrics.ssd_probe_r_bw_mbps),
+                    ("w_iops", metrics.ssd_probe_w_iops),
+                    ("r_iops", metrics.ssd_probe_r_iops),
+                    ("w_lat_ms", metrics.ssd_probe_w_lat_ms),
+                    ("r_lat_ms", metrics.ssd_probe_r_lat_ms),
+                ):
+                    val = probe.get(raw_key)
+                    gauge.labels(**labels).set(
+                        val if val is not None else -1.0
+                    )
                 probe_time = self._probe_times[i]
                 metrics.ssd_probe_age_seconds.labels(**labels).set(
                     time.monotonic() - probe_time

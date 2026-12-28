@@ -14,8 +14,9 @@ from __future__ import annotations
 
 # Standard
 from pathlib import Path
-from typing import Mapping, Optional
+from typing import Any, Mapping, Optional
 import json
+import mmap
 import os
 import random as _probe_random
 import subprocess
@@ -42,8 +43,14 @@ _PROBE_SEQ_BYTES = 256 * 1024 * 1024
 #: Random I/O block size in bytes (4 KB).
 _PROBE_BLOCK = 4096
 
-#: Number of random I/O operations per probe.
-_PROBE_RANDOM_OPS = 1000
+#: Number of random write operations per probe (design: 200).
+_PROBE_W_RANDOM_OPS = 200
+
+#: Number of random read operations per probe (design: 1000).
+_PROBE_R_RANDOM_OPS = 1000
+
+#: Number of individual I/Os for the minimum-latency measurement.
+_PROBE_LAT_OPS = 8
 
 
 class MetricCollector:
@@ -101,9 +108,12 @@ class MetricCollector:
     def probe_perf(self) -> dict[str, Optional[float]]:
         """Run an active bandwidth probe on this disk.
 
-        Writes and reads a 256 MB test file sequentially (bandwidth),
-        then does 1000 random 4 KB writes and reads (IOPS, latency).
-        The test file is deleted after the probe.
+        Writes a 256 MB test file with O_DIRECT (falls back to
+        buffered I/O + fsync when O_DIRECT is not supported), then
+        measures sequential write/read bandwidth, random write IOPS
+        (200 ops) and random read IOPS (1000 ops), and the minimum
+        latency of 8 individual 4 KB writes and reads. The test file
+        is deleted after the probe.
 
         Returns:
             A dict with ``w_bw_mbps``, ``r_bw_mbps``, ``w_iops``,
@@ -114,52 +124,105 @@ class MetricCollector:
         """
         test_path = self._mount / _PROBE_FILE
         result: dict[str, Optional[float]] = {}
+
+        use_direct = self._try_o_direct()
+
         try:
-            # --- sequential write ---
-            buffer = b"\x00" * _PROBE_SEQ_BYTES
-            start = time.perf_counter()
-            with open(test_path, "wb") as f:
-                f.write(buffer)
-            elapsed = time.perf_counter() - start
-            result["w_bw_mbps"] = _PROBE_SEQ_BYTES / (1024 * 1024) / elapsed
-            result["w_lat_ms"] = elapsed * 1000.0
-
-            # --- sequential read ---
-            start = time.perf_counter()
-            with open(test_path, "rb") as f:
-                _ = f.read()
-            elapsed = time.perf_counter() - start
-            result["r_bw_mbps"] = _PROBE_SEQ_BYTES / (1024 * 1024) / elapsed
-            result["r_lat_ms"] = elapsed * 1000.0
-
-            # --- random write (4K) ---
-            block = b"\x00" * _PROBE_BLOCK
-            fd = os.open(test_path, os.O_WRONLY)
+            # === Phase 1: sequential write (256MB) + fsync ===
+            w_flags = os.O_WRONLY | os.O_CREAT
+            if use_direct:
+                w_flags |= os.O_DIRECT
+            fd = os.open(test_path, w_flags)
             try:
+                buf = self._make_buffer(_PROBE_SEQ_BYTES, use_direct)
                 start = time.perf_counter()
-                for _ in range(_PROBE_RANDOM_OPS):
-                    offset = _probe_random.randrange(
-                        0, _PROBE_SEQ_BYTES - _PROBE_BLOCK
-                    )
-                    os.pwrite(fd, block, offset)
+                if use_direct:
+                    os.pwrite(fd, buf, 0)
+                else:
+                    os.write(fd, bytes(buf))
+                os.fsync(fd)
                 elapsed = time.perf_counter() - start
+                result["w_bw_mbps"] = _PROBE_SEQ_BYTES / (1024**2) / elapsed
+                if isinstance(buf, mmap.mmap):
+                    buf.close()
             finally:
                 os.close(fd)
-            result["w_iops"] = _PROBE_RANDOM_OPS / elapsed
 
-            # --- random read (4K) ---
+            # === Phase 2: random write (200 × 4K) → w_iops ===
+            fd = os.open(test_path, os.O_WRONLY | (os.O_DIRECT if use_direct else 0))
+            try:
+                block = self._make_buffer(_PROBE_BLOCK, use_direct)
+                offsets = self._random_offsets(_PROBE_W_RANDOM_OPS)
+                start = time.perf_counter()
+                for offset in offsets:
+                    os.pwrite(fd, block, offset)
+                elapsed = time.perf_counter() - start
+                result["w_iops"] = _PROBE_W_RANDOM_OPS / elapsed
+            finally:
+                os.close(fd)
+
+            # === Phase 3: min write latency (8 individual 4K writes) ===
+            fd = os.open(test_path, os.O_WRONLY | (os.O_DIRECT if use_direct else 0))
+            try:
+                block = self._make_buffer(_PROBE_BLOCK, use_direct)
+                latencies: list[float] = []
+                for offset in self._random_offsets(_PROBE_LAT_OPS):
+                    start = time.perf_counter()
+                    os.pwrite(fd, block, offset)
+                    latencies.append(time.perf_counter() - start)
+                result["w_lat_ms"] = min(latencies) * 1000.0
+            finally:
+                os.close(fd)
+
+            # === Phase 4: evict page cache before reads ===
+            # ensure the read measurements go to the disk, not cache
+            fd = os.open(test_path, os.O_RDONLY)
+            try:
+                if hasattr(os, "posix_fadvise"):
+                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            finally:
+                os.close(fd)
+
+            # === Phase 5: random read (1000 × 4K) → r_iops ===
+            fd = os.open(test_path, os.O_RDONLY | (os.O_DIRECT if use_direct else 0))
+            try:
+                offsets = self._random_offsets(_PROBE_R_RANDOM_OPS)
+                start = time.perf_counter()
+                for offset in offsets:
+                    os.pread(fd, _PROBE_BLOCK, offset)
+                elapsed = time.perf_counter() - start
+                result["r_iops"] = _PROBE_R_RANDOM_OPS / elapsed
+            finally:
+                os.close(fd)
+
+            # === Phase 6: min read latency (8 individual 4K reads) ===
+            fd = os.open(test_path, os.O_RDONLY | (os.O_DIRECT if use_direct else 0))
+            try:
+                latencies = []
+                for offset in self._random_offsets(_PROBE_LAT_OPS):
+                    start = time.perf_counter()
+                    os.pread(fd, _PROBE_BLOCK, offset)
+                    latencies.append(time.perf_counter() - start)
+                result["r_lat_ms"] = min(latencies) * 1000.0
+            finally:
+                os.close(fd)
+
+            # === Phase 7: sequential read (256MB) → r_bw_mbps ===
+            # page cache was evicted in phase 4 and O_DIRECT reads in
+            # phases 5-6 did not repopulate it, so this reads from disk
             fd = os.open(test_path, os.O_RDONLY)
             try:
                 start = time.perf_counter()
-                for _ in range(_PROBE_RANDOM_OPS):
-                    offset = _probe_random.randrange(
-                        0, _PROBE_SEQ_BYTES - _PROBE_BLOCK
-                    )
-                    os.pread(fd, _PROBE_BLOCK, offset)
+                total = 0
+                while total < _PROBE_SEQ_BYTES:
+                    data = os.pread(fd, 1024 * 1024, total)
+                    if not data:
+                        break
+                    total += len(data)
                 elapsed = time.perf_counter() - start
+                result["r_bw_mbps"] = _PROBE_SEQ_BYTES / (1024**2) / elapsed
             finally:
                 os.close(fd)
-            result["r_iops"] = _PROBE_RANDOM_OPS / elapsed
 
             return result
         finally:
@@ -167,6 +230,59 @@ class MetricCollector:
                 test_path.unlink()
             except OSError:
                 pass
+
+    # -----------------------------------------------------------------
+    # Probe helpers
+    # -----------------------------------------------------------------
+
+    def _try_o_direct(self) -> bool:
+        """Check whether O_DIRECT is available on this mount.
+
+        Returns:
+            ``True`` when ``os.O_DIRECT`` exists and a test file can
+            be opened with it on this filesystem.
+        """
+        if not hasattr(os, "O_DIRECT"):
+            return False
+        test_path = self._mount / _PROBE_FILE
+        try:
+            fd = os.open(test_path, os.O_WRONLY | os.O_CREAT | os.O_DIRECT)
+            os.close(fd)
+            return True
+        except OSError:
+            return False
+
+    @staticmethod
+    def _make_buffer(size: int, aligned: bool) -> Any:
+        """Allocate an I/O buffer, page-aligned when O_DIRECT is used.
+
+        Args:
+            size: The buffer size in bytes.
+            aligned: When ``True``, use ``mmap`` (guaranteed
+                page-aligned for O_DIRECT); otherwise plain bytes.
+
+        Returns:
+            A writable buffer object.
+        """
+        if aligned:
+            return mmap.mmap(-1, size)
+        return b"\x00" * size
+
+    @staticmethod
+    def _random_offsets(count: int) -> list[int]:
+        """Generate block-aligned random offsets within the probe file.
+
+        Args:
+            count: Number of offsets to generate.
+
+        Returns:
+            A list of 4K-aligned offsets in [0, seq_bytes - block).
+        """
+        max_blocks = (_PROBE_SEQ_BYTES - _PROBE_BLOCK) // _PROBE_BLOCK
+        return [
+            _probe_random.randrange(max_blocks) * _PROBE_BLOCK
+            for _ in range(count)
+        ]
 
     # -----------------------------------------------------------------
     # SMART data

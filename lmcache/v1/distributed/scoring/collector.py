@@ -184,13 +184,23 @@ class MetricCollector:
                 os.close(fd)
 
             # === Phase 5: random read (1000 × 4K) → r_iops ===
+            # O_DIRECT reads require a page-aligned writable buffer;
+            # os.pread allocates its own bytes which is not aligned, so
+            # use os.preadv with an mmap buffer instead
             fd = os.open(test_path, os.O_RDONLY | (os.O_DIRECT if use_direct else 0))
             try:
                 offsets = self._random_offsets(_PROBE_R_RANDOM_OPS)
+                read_buf = self._make_read_buffer(use_direct)
                 start = time.perf_counter()
-                for offset in offsets:
-                    os.pread(fd, _PROBE_BLOCK, offset)
+                if use_direct:
+                    for offset in offsets:
+                        os.preadv(fd, [read_buf], offset)
+                else:
+                    for offset in offsets:
+                        os.pread(fd, _PROBE_BLOCK, offset)
                 elapsed = time.perf_counter() - start
+                if read_buf is not None:
+                    read_buf.close()
                 result["r_iops"] = _PROBE_R_RANDOM_OPS / elapsed
             finally:
                 os.close(fd)
@@ -199,10 +209,18 @@ class MetricCollector:
             fd = os.open(test_path, os.O_RDONLY | (os.O_DIRECT if use_direct else 0))
             try:
                 latencies = []
-                for offset in self._random_offsets(_PROBE_LAT_OPS):
-                    start = time.perf_counter()
-                    os.pread(fd, _PROBE_BLOCK, offset)
-                    latencies.append(time.perf_counter() - start)
+                if use_direct:
+                    read_buf = self._make_read_buffer(use_direct)
+                    for offset in self._random_offsets(_PROBE_LAT_OPS):
+                        start = time.perf_counter()
+                        os.preadv(fd, [read_buf], offset)
+                        latencies.append(time.perf_counter() - start)
+                    read_buf.close()
+                else:
+                    for offset in self._random_offsets(_PROBE_LAT_OPS):
+                        start = time.perf_counter()
+                        os.pread(fd, _PROBE_BLOCK, offset)
+                        latencies.append(time.perf_counter() - start)
                 result["r_lat_ms"] = min(latencies) * 1000.0
             finally:
                 os.close(fd)
@@ -251,6 +269,27 @@ class MetricCollector:
             return True
         except OSError:
             return False
+
+    @staticmethod
+    def _make_read_buffer(use_direct: bool) -> Optional[mmap.mmap]:
+        """Allocate a writable, page-aligned read buffer for preadv.
+
+        ``os.pread`` allocates its own bytes object which is not
+        page-aligned; O_DIRECT reads fail with EINVAL.  This buffer
+        is used with ``os.preadv`` which reads into the provided
+        writable buffer.
+
+        Args:
+            use_direct: When ``True``, return an mmap buffer
+                (page-aligned, required for O_DIRECT); when ``False``,
+                return ``None`` (the caller uses ``os.pread`` instead).
+
+        Returns:
+            An mmap buffer, or ``None`` when O_DIRECT is not in use.
+        """
+        if use_direct:
+            return mmap.mmap(-1, _PROBE_BLOCK)
+        return None
 
     @staticmethod
     def _make_buffer(size: int, aligned: bool) -> Any:

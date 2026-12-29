@@ -12,11 +12,17 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional
 import os
+import re
 
 _SYS_BLOCK = Path("/sys/block")
 _SYS_DEV_BLOCK = Path("/sys/dev/block")
 _SYS_CLASS_THERMAL = Path("/sys/class/thermal")
 _SYS_CLASS_HWMON = Path("/sys/class/hwmon")
+
+#: Whole-disk device names where the trailing digits are part of the
+#: name, not a partition number: loop devices (loop61), RAM disks
+#: (ram0), MD RAID (md0), zram.  These pass through unchanged.
+_WHOLE_DISK_DIGITS = re.compile(r"^(?:loop|ram|md|zram)\d+$")
 
 
 def find_block_device(mount_path: str) -> Optional[str]:
@@ -115,11 +121,17 @@ def _resolve_partition(name: str) -> str:
     # Device mapper: not a partition; stripping digits gives "dm-"
     if name.startswith("dm-"):
         return name
-    # NVMe: "p<digits>" suffix marks a partition (nvme0n1p3);
-    # a whole disk (nvme0n1) has no "p" — return as-is
-    if "nvme" in name:
+    # NVMe / eMMC: "p<digits>" suffix marks a partition (nvme0n1p3,
+    # mmcblk0p1); a whole disk (nvme0n1, mmcblk0) has no "p" — its
+    # trailing digits are part of the name
+    if "nvme" in name or "mmcblk" in name:
         if "p" in name:
             return name.rsplit("p", 1)[0]
+        return name
+    # Loop devices, RAM disks, MD RAID, zram: the trailing digits
+    # are part of the device name (loop61, ram0, md0), not a
+    # partition number
+    if _WHOLE_DISK_DIGITS.match(name):
         return name
     # SATA/SCSI: sda1 -> sda (partition); sda -> sda (whole disk)
     stripped = name.rstrip("0123456789")

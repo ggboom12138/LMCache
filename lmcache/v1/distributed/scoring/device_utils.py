@@ -51,17 +51,77 @@ def find_block_device(mount_path: str) -> Optional[str]:
         name = os.path.basename(real)
         if not name:
             return None
-        return _resolve_partition(name)
+        return _resolve_to_physical_disk(name)
     except (OSError, ValueError):
         return None
 
 
+def _resolve_to_physical_disk(name: str) -> Optional[str]:
+    """Map a device name to its parent physical disk.
+
+    Device-mapper volumes (dm-*) follow their ``slaves`` symlinks to
+    the underlying physical device; everything else goes to
+    ``_resolve_partition``.
+    """
+    if name.startswith("dm-"):
+        return _resolve_dm(name)
+    return _resolve_partition(name)
+
+
+def _resolve_dm(name: str, _depth: int = 0) -> Optional[str]:
+    """Follow a device-mapper volume to its underlying physical disk.
+
+    ``/sys/block/dm-X/slaves/`` contains symlinks to the underlying
+    devices (partitions or whole disks).  For multi-device volumes
+    (RAID, LVM spanning several disks) the first slave is used —
+    the underlying disk is ambiguous in that case.  Stacked dm
+    (dm-crypt on LVM) recurses, with a depth cap against cycles.
+
+    Args:
+        name: The dm device name (e.g. ``"dm-4"``).
+        _depth: Recursion guard (internal use).
+
+    Returns:
+        The underlying physical disk name, or ``None`` when it
+        cannot be determined.
+    """
+    if _depth > 4:
+        return None
+    slaves_dir = _SYS_BLOCK / name / "slaves"
+    if not slaves_dir.is_dir():
+        return None
+    try:
+        slaves = sorted(slaves_dir.iterdir())
+    except OSError:
+        return None
+    if not slaves:
+        return None
+    slave_name = slaves[0].name
+    if slave_name.startswith("dm-"):
+        return _resolve_dm(slave_name, _depth + 1)
+    return _resolve_partition(slave_name)
+
+
 def _resolve_partition(name: str) -> str:
-    """Map a partition name to its parent disk (e.g. sda1 -> sda)."""
-    # NVMe: nvme0n1p3 -> nvme0n1
-    if "nvme" in name and "p" in name:
-        return name.rsplit("p", 1)[0]
-    # SATA/SCSI: sda1 -> sda (strip trailing digits)
+    """Map a partition name to its parent disk.
+
+    NVMe partitions (``nvme0n1p3`` -> ``nvme0n1``) strip the
+    ``p<digits>`` suffix; NVMe whole disks (``nvme0n1``) and
+    SATA/SCSI whole disks (``sda``) pass through unchanged.
+    Device-mapper names pass through (resolved separately via
+    ``_resolve_dm``); stripping their digits would produce
+    ``dm-`` which is not a device.
+    """
+    # Device mapper: not a partition; stripping digits gives "dm-"
+    if name.startswith("dm-"):
+        return name
+    # NVMe: "p<digits>" suffix marks a partition (nvme0n1p3);
+    # a whole disk (nvme0n1) has no "p" — return as-is
+    if "nvme" in name:
+        if "p" in name:
+            return name.rsplit("p", 1)[0]
+        return name
+    # SATA/SCSI: sda1 -> sda (partition); sda -> sda (whole disk)
     stripped = name.rstrip("0123456789")
     if stripped and stripped != name:
         return stripped

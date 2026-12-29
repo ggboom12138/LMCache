@@ -332,6 +332,10 @@ class MetricCollector:
         device = device_utils.find_block_device(str(self._mount))
         if device is None:
             return {}
+        # find_block_device returns the sysfs short name (nvme1n1);
+        # smartctl needs the /dev path
+        if not device.startswith("/dev/"):
+            device = f"/dev/{device}"
         try:
             result = subprocess.run(
                 [_SMARTCTL, "-A", "--json", device],
